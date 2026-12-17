@@ -947,7 +947,9 @@ async function descargarBHE(page: Page, month: string, year: string): Promise<ob
 // leen por posición en la tabla pero estaban vacíos en la cuenta de prueba.)
 const MESES_BHE = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
 
-async function descargarBHEAnual(page: Page, year: string): Promise<object> {
+async function descargarBHEAnual(page: Page, year: string, captura = false): Promise<object> {
+  // Captura con ancho de escritorio para que la tabla del informe se vea completa.
+  if (captura) await page.setViewport({ width: 1280, height: 900 });
   await page.goto(
     `https://loa.sii.cl/cgi_IMT/TMBCOC_MenuConsultasContribRec.cgi?dummy=${Date.now()}`,
     { waitUntil: "domcontentloaded", timeout: PAGE_TIMEOUT_MS }
@@ -977,7 +979,21 @@ async function descargarBHEAnual(page: Page, year: string): Promise<object> {
     retencionContribuyente: parseMontoBHE(xv[`${m}3`]),
     totalLiquido: parseMontoBHE(xv[`sum${m}`]),
   }));
+
+  // Captura de la pantalla del informe, tal como la ve el usuario. Si falla, se informa sin ella.
+  let imagen: { formato: "png"; base64: string } | null = null;
+  if (captura) {
+    try {
+      await new Promise((r) => setTimeout(r, 800));
+      const b64 = await page.screenshot({ type: "png", fullPage: true, encoding: "base64" }) as string;
+      imagen = { formato: "png", base64: b64 };
+      console.log(`[bheAnual] captura: ${Math.round(b64.length * 0.75 / 1024)} KB`);
+    } catch (e) {
+      console.warn("[bheAnual] no se pudo capturar la pantalla:", (e as Error).message);
+    }
+  }
   return {
+    ...(captura ? { captura: imagen } : {}),
     anio: Number(xv["anio_consulta"]) || Number(year),
     contribuyente: { rut: `${xv["rut_arrastre"]}-${xv["dv_arrastre"]}`, nombre: xv["nombre_contribuyente"] },
     meses,
@@ -1998,7 +2014,7 @@ app.post("/api/F22/catalogo/:at", requireApiKey, catalogoLimiter, async (req: Re
 function rutaPorAnioTributario(
   ruta: string,
   etiqueta: string,
-  fn: (page: Page, rut: string, at: string) => Promise<object>
+  fn: (page: Page, rut: string, at: string, body: Record<string, unknown>) => Promise<object>
 ): void {
   app.post(ruta, requireApiKey, heavyLimiter, async (req: Request, res: Response) => {
     const { at } = req.params;
@@ -2011,7 +2027,7 @@ function rutaPorAnioTributario(
     if (!checkRutCooldown(creds.user, res)) return;
     try {
       const data = await withTimeout(
-        conSesionSii(etiqueta, creds.user, creds.pass, (page) => fn(page, creds.user, at)),
+        conSesionSii(etiqueta, creds.user, creds.pass, (page) => fn(page, creds.user, at, (req.body ?? {}) as Record<string, unknown>)),
         REQUEST_TIMEOUT_MS,
         `consulta ${etiqueta}`
       );
@@ -2029,7 +2045,7 @@ rutaPorAnioTributario("/api/F22/detalle/:at", "detalle F22", descargarF22Detalle
 rutaPorAnioTributario("/api/F22/estado/:at", "estado F22", descargarF22Estado);
 rutaPorAnioTributario("/api/DDJJ/estado/:at", "estado DDJJ", descargarDDJJEstado);
 rutaPorAnioTributario("/api/terceros/:at", "información de terceros", descargarTerceros);
-rutaPorAnioTributario("/api/boletas/recibidas-anual/:at", "informe anual BHE", (page, _rut, anio) => descargarBHEAnual(page, anio));
+rutaPorAnioTributario("/api/boletas/recibidas-anual/:at", "informe anual BHE", (page, _rut, anio, body) => descargarBHEAnual(page, anio, !!body.Captura));
 
 const DJ_REGEX = /^\d{4}$/;
 
@@ -2256,6 +2272,7 @@ function validarItemsLote(raw: unknown): { items: ItemLote[] } | { error: string
       item.detallado = it.detallado === true;
       item.captura = it.captura === true;
     }
+    if (it.tipo === "bhe_anual") item.captura = it.captura === true;
     if (it.tipo === "ddjj_detalle") {
       const dj = Number(it.dj);
       if (!Number.isInteger(dj) || !DJ_REGEX.test(String(dj))) {
@@ -2289,7 +2306,7 @@ function descargarItemLote(page: Page, rut: string, item: ItemLote): Promise<obj
     case "ddjj_detalle":
       return descargarDDJJDetalle(page, rut, anio, String(item.dj));
     case "bhe_anual":
-      return descargarBHEAnual(page, anio);
+      return descargarBHEAnual(page, anio, item.captura === true);
     case "terceros":
       return descargarTerceros(page, rut, anio);
   }
