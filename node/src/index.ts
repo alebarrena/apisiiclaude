@@ -275,6 +275,32 @@ async function login(page: Page, user: string, pass: string): Promise<void> {
     page.off("dialog", onDialog);
   }
 
+  // Desde el servidor, a veces el SII acepta la clave pero se queda en CAutInicio.cgi (el paso
+  // que crea la sesión) sin redirigir a Mi SII. Si no hay rechazo ni formulario a la vista, se
+  // abre Mi SII directo: con la sesión creada entra; si no, el SII no terminó el ingreso (503).
+  let entradaDirecta = false;
+  if (page.url().includes("/CAutInicio.cgi") && !RECHAZO_CLAVE.test(dialogo)) {
+    const estado = await page
+      .evaluate(() => ({
+        texto: document.body?.innerText ?? "",
+        hayFormulario: !!document.querySelector("#rutcntr") && !!document.querySelector("#clave"),
+      }))
+      .catch(() => ({ texto: "", hayFormulario: false }));
+    if (!estado.hayFormulario && !RECHAZO_CLAVE.test(estado.texto)) {
+      console.warn(
+        `[login] CAutInicio.cgi no redirigió; texto: «${estado.texto
+          .replace(/\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]/g, "<RUT>")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 300)}». Se abre Mi SII directo.`
+      );
+      entradaDirecta = true;
+      await page
+        .goto("https://misiir.sii.cl/cgi_misii/siihome.cgi", { waitUntil: "domcontentloaded", timeout: 30_000 })
+        .catch(() => null);
+    }
+  }
+
   const url = new URL(page.url());
   if (!url.hostname.includes("zeusr.sii.cl")) {
     // Con muchos ingresos seguidos el SII redirige a una página de ayuda en vez de Mi SII.
@@ -285,7 +311,15 @@ async function login(page: Page, user: string, pass: string): Promise<void> {
         503
       );
     }
+    if (entradaDirecta) console.log("[login] entrada directa a Mi SII OK");
     return;
+  }
+  if (entradaDirecta) {
+    console.warn(`[login] la entrada directa a Mi SII volvió a ${url.pathname}`);
+    throw new SiiLoginError(
+      "El SII aceptó los datos pero no terminó de abrir la sesión. Reintente en unos minutos.",
+      503
+    );
   }
 
   const pantalla = await page
