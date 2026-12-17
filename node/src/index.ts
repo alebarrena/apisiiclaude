@@ -216,7 +216,8 @@ class SiiLoginError extends Error {
 const ESPERA_INGRESO_MS = 20_000;
 // Palabras con que el SII rechaza RUT o clave (en el formulario o en un diálogo). El texto
 // fijo de la pantalla de ingreso no contiene ninguna de ellas.
-const RECHAZO_CLAVE = /incorrect|inv[aá]lid|err[oó]ne|no coincide|bloquead|intentos fallidos/i;
+// Ej.: «La Clave Tributaria ingresada no es correcta» (código 01.01.226.500.720.20).
+const RECHAZO_CLAVE = /incorrect|no es correct|inv[aá]lid|err[oó]ne|no coincide|bloquead|intentos fallidos/i;
 
 // Ingresa con RUT y clave tributaria. Si el ingreso no se completa, distingue una clave rechazada
 // (401) de una pantalla intermedia del SII (409) y de un SII que no responde o limita los
@@ -564,10 +565,11 @@ async function fetchRCV(
   user: string,
   pass: string,
   mode: "compras" | "ventas",
-  detallado = false
+  detallado = false,
+  captura = false
 ): Promise<object> {
   return conSesionSii("RCV", user, pass, (page) =>
-    descargarRCV(page, month, year, user, mode, detallado)
+    descargarRCV(page, month, year, user, mode, detallado, captura)
   );
 }
 
@@ -580,7 +582,8 @@ async function descargarRCV(
   year: string,
   user: string,
   mode: "compras" | "ventas",
-  detallado = false
+  detallado = false,
+  captura = false
 ): Promise<object> {
   const operacion   = mode === "compras" ? "COMPRA" : "VENTA";
   const ptributario = year + month.padStart(2, "0");
@@ -631,6 +634,10 @@ async function descargarRCV(
       }
     };
     page.on("response", onResponse);
+
+    // La captura se saca con un ancho de escritorio: con el viewport por defecto (800 px) el
+    // portal RCV se ve en su versión angosta y la tabla del resumen queda cortada.
+    if (captura) await page.setViewport({ width: 1280, height: 900 });
 
     // 2. Navegar al portal RCV
     await page.goto("https://www4.sii.cl/consdcvinternetui/", {
@@ -705,6 +712,20 @@ async function descargarRCV(
 
     const summaries = parseRcvSummaryFromJson(summaryRaw, operacion);
 
+    // Captura de la pantalla del resumen (tal como la ve el usuario en el SII), antes de
+    // pedir los detalles. Si falla no se pierde la consulta: se informa sin captura.
+    let imagen: { formato: "png"; base64: string } | null = null;
+    if (captura) {
+      try {
+        await new Promise((r) => setTimeout(r, 800));
+        const b64 = await page.screenshot({ type: "png", fullPage: true, encoding: "base64" }) as string;
+        imagen = { formato: "png", base64: b64 };
+        console.log(`[fetchRCV] captura ${operacion}: ${Math.round(b64.length * 0.75 / 1024)} KB`);
+      } catch (e) {
+        console.warn(`[fetchRCV] no se pudo capturar la pantalla ${operacion}:`, (e as Error).message);
+      }
+    }
+
     // 6. Si se piden detalles, hacer clic en "Descargar Detalles"
     const clickDescargarDetalles = () => page.evaluate(() => {
       const isDetalles = (b: Element) => /descargar\s*det/i.test(b.textContent?.trim() ?? "");
@@ -756,10 +777,11 @@ async function descargarRCV(
       periodo:    ptributario,
     };
 
+    const extra = captura ? { captura: imagen } : {};
     if (operacion === "COMPRA") {
-      return { caratula, compras: { resumenes: summaries, detalleCompras: detalles } };
+      return { caratula, compras: { resumenes: summaries, detalleCompras: detalles }, ...extra };
     }
-    return { caratula, ventas: { resumenes: summaries, detalleVentas: detalles } };
+    return { caratula, ventas: { resumenes: summaries, detalleVentas: detalles }, ...extra };
 
   } finally {
     if (onResponse) page.off("response", onResponse);
@@ -2088,9 +2110,10 @@ app.post("/api/RCV/compras/:month/:year", requireApiKey, heavyLimiter, async (re
   if (!creds) return;
   if (!checkRutCooldown(creds.user, res)) return;
   const detallado = !!req.body.Detallado;
+  const captura = !!req.body.Captura;
   try {
     const data = await withTimeout(
-      fetchRCV(month, year, creds.user, creds.pass, "compras", detallado),
+      fetchRCV(month, year, creds.user, creds.pass, "compras", detallado, captura),
       REQUEST_TIMEOUT_MS,
       "consulta RCV compras"
     );
@@ -2110,9 +2133,10 @@ app.post("/api/RCV/ventas/:month/:year", requireApiKey, heavyLimiter, async (req
   if (!creds) return;
   if (!checkRutCooldown(creds.user, res)) return;
   const detallado = !!req.body.Detallado;
+  const captura = !!req.body.Captura;
   try {
     const data = await withTimeout(
-      fetchRCV(month, year, creds.user, creds.pass, "ventas", detallado),
+      fetchRCV(month, year, creds.user, creds.pass, "ventas", detallado, captura),
       REQUEST_TIMEOUT_MS,
       "consulta RCV ventas"
     );
@@ -2170,6 +2194,7 @@ interface ItemLote {
   mes?: number;
   anio: number;
   detallado?: boolean;
+  captura?: boolean;
   dj?: number;
 }
 
@@ -2227,7 +2252,10 @@ function validarItemsLote(raw: unknown): { items: ItemLote[] } | { error: string
       return { error: `Ítem ${i}: 'anio' inválido. Use un año de 4 dígitos.` };
     }
     const item: ItemLote = anual ? { tipo: it.tipo as TipoLote, anio } : { tipo: it.tipo as TipoLote, mes, anio };
-    if (it.tipo === "rcv_compras" || it.tipo === "rcv_ventas") item.detallado = it.detallado === true;
+    if (it.tipo === "rcv_compras" || it.tipo === "rcv_ventas") {
+      item.detallado = it.detallado === true;
+      item.captura = it.captura === true;
+    }
     if (it.tipo === "ddjj_detalle") {
       const dj = Number(it.dj);
       if (!Number.isInteger(dj) || !DJ_REGEX.test(String(dj))) {
@@ -2247,9 +2275,9 @@ function descargarItemLote(page: Page, rut: string, item: ItemLote): Promise<obj
     case "f29_detalle":
       return descargarF29Detalle(page, rut, mes, anio);
     case "rcv_compras":
-      return descargarRCV(page, mes, anio, rut, "compras", item.detallado === true);
+      return descargarRCV(page, mes, anio, rut, "compras", item.detallado === true, item.captura === true);
     case "rcv_ventas":
-      return descargarRCV(page, mes, anio, rut, "ventas", item.detallado === true);
+      return descargarRCV(page, mes, anio, rut, "ventas", item.detallado === true, item.captura === true);
     case "bhe_recibidas":
       return descargarBHE(page, mes, anio);
     case "f22_detalle":
