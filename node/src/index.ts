@@ -1745,7 +1745,7 @@ async function descargarTerceros(page: Page, rut: string, at: string): Promise<o
           page,
           { periodo: `${at}00`, rut: num, dv, dj: Number(dj), key: entrada.formKey ?? info.key ?? 0 },
           2,
-          (resumen?.cantRegistros ?? 0) > 0
+          resumen?.cantRegistros ?? undefined
         );
         detalle = r.secciones;
         error = r.error;
@@ -1813,8 +1813,9 @@ async function descargarSeccionesDj(
   page: Page,
   base: Record<string, unknown>,
   tipoConsulta: 1 | 2,
-  hayCasos = false
+  casosEsperados?: number
 ): Promise<{ secciones: object[]; error?: string }> {
+  const hayCasos = (casosEsperados ?? 0) > 0;
   const pedir = (p: number, seccion: string) =>
     callTercerosService<{ listDetalle?: TablasPorSeccionRaw } | null>(page, "getDjDetalle", {
       ...base, page: p, seccion, tipoConsulta,
@@ -1835,22 +1836,40 @@ async function descargarSeccionesDj(
     }
   }
   const secciones: object[] = [];
+  // Primera tabla con datos de una respuesta, aunque el SII la devuelva bajo otra clave de sección o de tabla.
+  const primeraTabla = (l?: TablasPorSeccionRaw, sec?: string, nom?: string) =>
+    l?.[sec ?? ""]?.[nom ?? ""]?.tabla ??
+    Object.values(l ?? {}).flatMap((ts) => Object.values(ts ?? {})).find((x) => x?.tabla)?.tabla;
+  const filasDe = (tabla: unknown) =>
+    Object.values((tabla ?? {}) as Record<string, { tipoCelda?: string }>).filter((f) => f?.tipoCelda !== "cabecera").length;
+
   for (const [seccion, tablas] of Object.entries(listDetalle ?? {})) {
     for (const [nombre, t] of Object.entries(tablas ?? {})) {
-      const total = t?.cantRegistros ?? 0;
+      // cantRegistros no siempre viene en las DJ propias: si falta, se usan los casos de la presentación.
+      const total = t?.cantRegistros ?? casosEsperados ?? 0;
       const paginas: unknown[] = t?.tabla ? [t.tabla] : [];
       const vistas = new Set([JSON.stringify(t?.tabla ?? null)]);
+      let filas = filasDe(t?.tabla);
       let error: string | undefined;
       try {
-        // El SII no dice cuántos registros van por página: se pide la siguiente hasta que
-        // venga vacía o repetida.
-        for (let p = 2; total > 1 && paginas.length > 0 && p <= DDJJ_DETALLE_MAX_PAGINAS; p++) {
+        // Se pide la siguiente página hasta tener todos los registros, o hasta que venga vacía o repetida.
+        // Sin total conocido (0) se sigue igual: el corte es la página vacía o repetida.
+        for (let p = 2; paginas.length > 0 && (total === 0 || filas < total) && p <= DDJJ_DETALLE_MAX_PAGINAS; p++) {
           const d = await pedir(p, seccion);
-          const tabla = d?.listDetalle?.[seccion]?.[nombre]?.tabla;
+          let tabla = primeraTabla(d?.listDetalle, seccion, nombre);
+          // Si con el nombre de la sección no vino nada, se prueba con los nombres cortos que acepta el SII.
+          for (const s of SECCIONES_DJ_CONOCIDAS) {
+            if (tabla) break;
+            tabla = primeraTabla((await pedir(p, s))?.listDetalle, s, nombre);
+          }
           const clave = JSON.stringify(tabla ?? null);
           if (!tabla || Object.keys(tabla as object).length === 0 || vistas.has(clave)) break;
           vistas.add(clave);
           paginas.push(tabla);
+          filas += filasDe(tabla);
+        }
+        if (total > 0 && filas < total) {
+          error = `El SII informa ${total} registros y se descargaron ${filas} (${paginas.length} páginas).`;
         }
       } catch (err) {
         error = err instanceof Error ? err.message : "Error desconocido";
@@ -1859,6 +1878,7 @@ async function descargarSeccionesDj(
         seccion: textoSii(seccion),
         tabla: nombre,
         cantRegistros: total,
+        registrosDescargados: filas,
         paginas,
         ...(error ? { error } : {}),
       });
@@ -1897,7 +1917,7 @@ async function descargarDDJJDetalle(page: Page, rut: string, at: string, dj: str
         datos: t?.tabla ?? null,
       }))
     );
-    const { secciones: detalle, error: errorDetalle } = await descargarSeccionesDj(page, base, 1, (p.casos ?? 0) > 0);
+    const { secciones: detalle, error: errorDetalle } = await descargarSeccionesDj(page, base, 1, p.casos ?? undefined);
     // Sin observaciones el SII devuelve [{ observacion: "", descripcion: "Sin Información" }].
     const obs = await callTercerosService<DjObservacionRaw[] | null>(page, "getDjObservacion", base);
     const observaciones = (Array.isArray(obs) ? obs : [])
