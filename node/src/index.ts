@@ -1855,12 +1855,13 @@ async function descargarSeccionesDj(
         // Se pide la siguiente página hasta tener todos los registros, o hasta que venga vacía o repetida.
         // Sin total conocido (0) se sigue igual: el corte es la página vacía o repetida.
         for (let p = 2; paginas.length > 0 && (total === 0 || filas < total) && p <= DDJJ_DETALLE_MAX_PAGINAS; p++) {
-          const d = await pedir(p, seccion);
-          let tabla = primeraTabla(d?.listDetalle, seccion, nombre);
-          // Si con el nombre de la sección no vino nada, se prueba con los nombres cortos que acepta el SII.
-          for (const s of SECCIONES_DJ_CONOCIDAS) {
+          // La app del SII pagina con consultarPagina(keyDetalle): `seccion` es el nombre de la
+          // TABLA dentro de la sección (p. ej. "detalle"), no el de la sección ("DETALLE"). Con el
+          // nombre de la sección la página 2 llega vacía. Si no trae nada, se prueban las otras.
+          let tabla: unknown;
+          for (const s of [...new Set([nombre, seccion, ""])]) {
+            tabla = primeraTabla((await pedir(p, s))?.listDetalle, seccion, nombre);
             if (tabla) break;
-            tabla = primeraTabla((await pedir(p, s))?.listDetalle, s, nombre);
           }
           const clave = JSON.stringify(tabla ?? null);
           if (!tabla || Object.keys(tabla as object).length === 0 || vistas.has(clave)) break;
@@ -1904,7 +1905,9 @@ async function descargarDDJJDetalle(page: Page, rut: string, at: string, dj: str
   }
 
   const presentaciones: object[] = [];
-  for (const p of entrada.result.slice(0, DDJJ_DETALLE_MAX_PRESENTACIONES)) {
+  // La más reciente primero (fecha ISO): con muchas rectificatorias, la vigente queda dentro del tope.
+  const ordenadas = [...entrada.result].sort((a, b) => (b.fecha ?? "").localeCompare(a.fecha ?? ""));
+  for (const p of ordenadas.slice(0, DDJJ_DETALLE_MAX_PRESENTACIONES)) {
     const base = { periodo: `${at}${p.mes ?? "00"}`, rut: num, dv, dj: Number(dj), key: p.key };
     const resumenRaw = await callTercerosService<{ listResumen?: TablasPorSeccionRaw } | null>(
       page, "getDjResumen", { ...base, page: 1, seccion: "", tipoConsulta: 1 }
